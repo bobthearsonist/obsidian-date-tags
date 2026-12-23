@@ -783,7 +783,7 @@ var DateTagsPlugin = class extends Plugin {
   async processTrackedUserEdit(file, source) {
     if (!this.layoutReady || !this.processor)
       return false;
-    if (this.processingFiles.has(file.path) || this.processor.isModifying) {
+    if (this.isBusyWith(file)) {
       this.debugLog("processTrackedUserEdit: SKIPPED (already processing)", {
         file: file.path,
         source
@@ -817,6 +817,9 @@ var DateTagsPlugin = class extends Plugin {
       this.processingFiles.delete(file.path);
     }
   }
+  isBusyWith(file) {
+    return this.processingFiles.has(file.path) || this.processor.isModifying;
+  }
   // One report at a time: an edit is skipped while another note is being written.
   tagReportedEdits(paths) {
     const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
@@ -838,11 +841,15 @@ var DateTagsPlugin = class extends Plugin {
         continue;
       const activeFile = this.app.workspace.getActiveFile();
       const userTyping = activeFile?.path === file.path && Date.now() - this.lastUserEdit < this.settings.idleTimeMs;
-      const done = !userTyping && await this.processTrackedUserEdit(file, source);
-      if (done)
-        tagged.push(file.path);
-      else
+      for (let i = 0; i < 40 && this.isBusyWith(file); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const later = userTyping || this.isBusyWith(file);
+      if (later)
         this.editedFiles.add(file.path);
+      else if (await this.processTrackedUserEdit(file, source)) {
+        tagged.push(file.path);
+      }
     }
     return tagged;
   }
