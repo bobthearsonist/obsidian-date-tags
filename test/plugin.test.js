@@ -1,0 +1,165 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+
+class TFile {
+  constructor(path, { size = 0, ctime = Date.now(), mtime = ctime } = {}) {
+    this.path = path;
+    this.extension = path.split('.').pop();
+    this.stat = { size, ctime, mtime };
+  }
+}
+
+const obsidian = {
+  Plugin: class {
+    addSettingTab() {}
+    addCommand() {}
+    registerEvent() {}
+    register() {}
+    async loadData() {
+      return { enableIdleUpdate: false };
+    }
+  },
+  PluginSettingTab: class {},
+  Setting: class {},
+  Notice: class {},
+  TFile,
+};
+const load = Module._load;
+Module._load = function (request, ...rest) {
+  return request === 'obsidian' ? obsidian : load.call(this, request, ...rest);
+};
+const DateTagsPlugin = require('../main.source');
+Module._load = load;
+
+async function setup(t, { runCli = async () => 'ok' } = {}) {
+  const handlers = {};
+  const files = new Map();
+  const frontmatter = {};
+  const writes = [];
+  const state = { active: null };
+  const on = (name, handler) => {
+    handlers[name] = handler;
+  };
+
+  const plugin = new DateTagsPlugin();
+  plugin.app = {
+    workspace: {
+      on,
+      onLayoutReady: (ready) => ready(),
+      getActiveFile: () => state.active,
+    },
+    vault: { on, getAbstractFileByPath: (path) => files.get(path) },
+    plugins: { plugins: {} },
+    fileManager: {
+      async processFrontMatter(file, update) {
+        writes.push(file.path);
+        update((frontmatter[file.path] ||= {}));
+      },
+    },
+  };
+
+  const previousWindow = global.window;
+  global.window = { handleCli: runCli };
+  t.after(() => {
+    global.window = previousWindow;
+  });
+  await plugin.onload();
+
+  return {
+    handlers,
+    state,
+    writes,
+    frontmatter,
+    addFile(path, stat) {
+      const file = new TFile(path, stat);
+      files.set(path, file);
+      return file;
+    },
+  };
+}
+
+test('stamps an empty note on creation', async (t) => {
+  const ctx = await setup(t);
+  await ctx.handlers.create(ctx.addFile('notes/new.md'));
+
+  const result = ctx.frontmatter['notes/new.md'];
+  assert.ok(result.created);
+  assert.ok(result.modified);
+  assert.equal(result.type, 'note');
+  assert.equal(result.tags.length, 1);
+});
+
+test('leaves a note that arrives with content unchanged', async (t) => {
+  const ctx = await setup(t);
+  await ctx.handlers.create(ctx.addFile('notes/synced.md', { size: 120 }));
+  assert.deepEqual(ctx.writes, []);
+});
+
+test('stamps a note with content when it is open or opens right after creation', async (t) => {
+  const ctx = await setup(t);
+  const open = ctx.addFile('notes/open.md', { size: 40 });
+  ctx.state.active = open;
+  await ctx.handlers.create(open);
+
+  const templated = ctx.addFile('notes/daily.md', { size: 40 });
+  await ctx.handlers.create(templated);
+  assert.deepEqual(ctx.writes, ['notes/open.md']);
+  await ctx.handlers['file-open'](templated);
+  await ctx.handlers['file-open'](templated);
+
+  assert.deepEqual(ctx.writes, ['notes/open.md', 'notes/daily.md']);
+});
+
+test('does not stamp an arrived note that is opened later', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const ctx = await setup(t);
+  const file = ctx.addFile('notes/synced.md', { size: 120 });
+  await ctx.handlers.create(file);
+  t.mock.timers.tick(2001);
+  await ctx.handlers['file-open'](file);
+  await ctx.handlers['file-open'](null);
+  assert.deepEqual(ctx.writes, []);
+});
+
+test('fills in creation fields at the first edit, from the file creation time', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, 5, 13, 0, 0) });
+  const ctx = await setup(t);
+  const file = ctx.addFile('notes/synced.md', {
+    size: 120,
+    ctime: new Date(2026, 10, 3, 9, 30, 0).getTime(),
+  });
+  await ctx.handlers.create(file);
+
+  ctx.handlers['editor-change']({}, { file });
+  t.mock.timers.tick(6000);
+  await ctx.handlers.modify(file);
+
+  assert.deepEqual(ctx.frontmatter['notes/synced.md'], {
+    created: '2026-11-03 09:30:00',
+    type: 'note',
+    modified: '2026-11-05 13:00:06',
+    tags: ['date/2026/11/03', 'date/2026/11/05'],
+  });
+});
+
+test('separates CLI edits from sync writes that arrive during a command', async (t) => {
+  let ctx;
+  const runCli = async () => {
+    const now = Date.now();
+    const old = { size: 120, ctime: now - 60000, mtime: now - 5000 };
+    await ctx.handlers.create(ctx.addFile('notes/synced-new.md', old));
+    await ctx.handlers.modify(ctx.addFile('notes/synced-edit.md', old));
+    await ctx.handlers.create(ctx.addFile('notes/cli-new.md', { size: 20 }));
+    await ctx.handlers.modify(
+      ctx.addFile('notes/cli-edit.md', { size: 20, ctime: now - 60000, mtime: now })
+    );
+    return 'ok';
+  };
+  ctx = await setup(t, { runCli });
+
+  await global.window.handleCli(['eval']);
+
+  assert.deepEqual(ctx.writes, ['notes/cli-new.md', 'notes/cli-edit.md']);
+  assert.ok(ctx.frontmatter['notes/cli-new.md'].created);
+});

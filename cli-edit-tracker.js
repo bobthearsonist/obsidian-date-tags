@@ -16,12 +16,13 @@ function createCliEditTracker({ target, onCommandSettled, isEnabled }) {
       if (!isActive()) return inner.apply(this, [args, ...rest]);
 
       const files = new Set();
-      collectors.add(files);
+      const collector = { files, startedAt: Date.now() };
+      collectors.add(collector);
       let result;
       try {
         result = await inner.apply(this, [args, ...rest]);
       } finally {
-        collectors.delete(files);
+        collectors.delete(collector);
         if (files.size > 0 && isActive()) {
           const command = Array.isArray(args) ? args[0] : undefined;
           try {
@@ -51,10 +52,18 @@ function createCliEditTracker({ target, onCommandSettled, isEnabled }) {
     collectors.clear();
   }
 
-  function noteModified(path) {
+  // Sync tools write files with the modification time from the device that made
+  // the change. A time before the command started means the command did not
+  // write the file, even though the event arrived while it was running.
+  function noteModified(path, mtime = Infinity) {
     if (!path) return false;
-    for (const files of collectors) files.add(path);
-    return collectors.size > 0;
+    let attributed = false;
+    for (const { files, startedAt } of collectors) {
+      if (mtime < startedAt) continue;
+      files.add(path);
+      attributed = true;
+    }
+    return attributed;
   }
 
   return {

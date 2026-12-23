@@ -7,8 +7,7 @@ var __commonJS = (cb, mod) => function __require() {
 var require_date_helper = __commonJS({
   "date-helper.js"(exports2, module2) {
     var DateHelper2 = class _DateHelper {
-      static formatTimestamp() {
-        const now = /* @__PURE__ */ new Date();
+      static formatTimestamp(now = /* @__PURE__ */ new Date()) {
         return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(
           2,
           "0"
@@ -88,11 +87,14 @@ var require_frontmatter_manager = __commonJS({
         return this.app.fileManager.processFrontMatter(file, updateFrontmatter);
       }
       ensureFrontmatter(frontmatter, timestamp) {
-        if (!frontmatter.created) {
-          frontmatter.created = timestamp;
-        }
+        this.ensureCreationFields(frontmatter, timestamp);
         if (!frontmatter.modified) {
           frontmatter.modified = timestamp;
+        }
+      }
+      ensureCreationFields(frontmatter, createdTimestamp) {
+        if (!frontmatter.created) {
+          frontmatter.created = createdTimestamp;
         }
         if (this.settings.addTypeIfMissing && !frontmatter.type) {
           frontmatter.type = this.settings.typeValue;
@@ -224,12 +226,13 @@ var require_cli_edit_tracker = __commonJS({
           if (!isActive())
             return inner.apply(this, [args, ...rest]);
           const files = /* @__PURE__ */ new Set();
-          collectors.add(files);
+          const collector = { files, startedAt: Date.now() };
+          collectors.add(collector);
           let result;
           try {
             result = await inner.apply(this, [args, ...rest]);
           } finally {
-            collectors.delete(files);
+            collectors.delete(collector);
             if (files.size > 0 && isActive()) {
               const command = Array.isArray(args) ? args[0] : void 0;
               try {
@@ -256,12 +259,17 @@ var require_cli_edit_tracker = __commonJS({
         wrapper = null;
         collectors.clear();
       }
-      function noteModified(path) {
+      function noteModified(path, mtime = Infinity) {
         if (!path)
           return false;
-        for (const files of collectors)
+        let attributed = false;
+        for (const { files, startedAt } of collectors) {
+          if (mtime < startedAt)
+            continue;
           files.add(path);
-        return collectors.size > 0;
+          attributed = true;
+        }
+        return attributed;
       }
       return {
         install,
@@ -313,6 +321,7 @@ var DEFAULT_SETTINGS = {
   templaterDetectionDelay: 300,
   enableDebugLogging: false
 };
+var NEW_NOTE_OPEN_WINDOW_MS = 2e3;
 var FileProcessor = class {
   constructor(app, settings) {
     this.app = app;
@@ -375,6 +384,11 @@ var FileProcessor = class {
     const todayTag = DateHelper.buildDateTag(this.settings.baseTag);
     try {
       await this.safeUpdate(file, (frontmatter) => {
+        const createdAt = file.stat?.ctime ? new Date(file.stat.ctime) : /* @__PURE__ */ new Date();
+        this.frontmatterMgr.ensureCreationFields(
+          frontmatter,
+          DateHelper.formatTimestamp(createdAt)
+        );
         if (this.settings.updateFrontmatterModified && !this.settings.delegateModifiedToLinter) {
           this.frontmatterMgr.updateModified(frontmatter, timestamp);
         }
@@ -440,6 +454,7 @@ var DateTagsPlugin = class extends Plugin {
     this.layoutReadyTime = 0;
     this._processor = null;
     this.processingFiles = /* @__PURE__ */ new Set();
+    this.unopenedNewNotes = /* @__PURE__ */ new Map();
     this.api = {
       version: 1,
       buildDateTag: (dateInput = /* @__PURE__ */ new Date()) => DateHelper.buildDateTag(
@@ -528,6 +543,9 @@ var DateTagsPlugin = class extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("modify", (file) => this.handleModify(file))
+    );
+    this.registerEvent(
+      this.app.workspace.on("file-open", (file) => this.handleFileOpen(file))
     );
     const templaterEvents = [
       "templater:new-note-from-template",
@@ -630,10 +648,49 @@ var DateTagsPlugin = class extends Plugin {
       }
     }
   }
+  // The vault fires the same create event for a note the user makes and for one
+  // that sync or another program writes. A note the user makes is empty, or it
+  // opens right away with its template content.
   async handleCreate(file) {
     if (this.shouldSkipFile(file)) {
       return;
     }
+    const isOpen = this.app.workspace.getActiveFile()?.path === file.path;
+    if (file.stat.size > 0 && !isOpen) {
+      if (this.cliTracker?.noteModified(file.path, file.stat.mtime)) {
+        this.debugLog("handleCreate: DEFERRED (CLI command)", { file: file.path });
+        return;
+      }
+      this.debugLog("handleCreate: SKIPPED (not created by the user)", {
+        file: file.path
+      });
+      this.rememberUnopenedNewNote(file.path);
+      return;
+    }
+    await this.stampNewNote(file);
+  }
+  rememberUnopenedNewNote(path) {
+    const now = Date.now();
+    for (const [oldPath, createdAt] of this.unopenedNewNotes) {
+      if (now - createdAt <= NEW_NOTE_OPEN_WINDOW_MS)
+        break;
+      this.unopenedNewNotes.delete(oldPath);
+    }
+    this.unopenedNewNotes.delete(path);
+    this.unopenedNewNotes.set(path, now);
+  }
+  async handleFileOpen(file) {
+    const createdAt = this.unopenedNewNotes.get(file?.path);
+    if (createdAt === void 0)
+      return;
+    this.unopenedNewNotes.delete(file.path);
+    if (Date.now() - createdAt > NEW_NOTE_OPEN_WINDOW_MS)
+      return;
+    if (this.shouldSkipFile(file))
+      return;
+    await this.stampNewNote(file);
+  }
+  async stampNewNote(file) {
     if (this.processingFiles.has(file.path)) {
       this.debugLog("handleCreate: SKIPPED (already processing)", {
         file: file.path
@@ -650,7 +707,7 @@ var DateTagsPlugin = class extends Plugin {
     }
   }
   async handleModify(file) {
-    if (this.layoutReady && !this.processor?.isModifying && this.cliTracker?.noteModified(file.path)) {
+    if (this.layoutReady && !this.processor?.isModifying && this.cliTracker?.noteModified(file.path, file.stat?.mtime)) {
       this.debugLog("handleModify: DEFERRED (CLI command)", { file: file.path });
       return;
     }
