@@ -34,7 +34,7 @@ Back up your vault before enabling automatic frontmatter changes.
 
 ## What it changes
 
-- Adds `created`, `modified`, and an optional `type` property to new, in-scope Markdown notes.
+- Adds `created`, `modified`, and an optional `type` property to in-scope Markdown notes that you create, and fills in missing ones when you first edit any other note.
 - Adds a nested date tag such as `date/2026/11/03` to notes after tracked edits.
 - Keeps the creation-date tag first and avoids adding the same day's tag twice.
 - Limits tracking to selected folders and can exclude templates or other folders.
@@ -60,9 +60,10 @@ For backdated notes, set `created` to the intended creation date. Template-compl
 
 | Change | What happens |
 | --- | --- |
-| A new, in-scope Markdown note is created | Adds initial frontmatter and today's date tag. If a matching Templater creation rule is enabled, waits for Templater to finish first. |
+| You create an in-scope Markdown note | Adds initial frontmatter and today's date tag if the note is empty or opens within two seconds. If a matching Templater creation rule is enabled, waits for Templater to finish first. |
+| A note with content arrives through sync, the filesystem, or another plugin | Leaves it unchanged. Your first edit adds the missing properties, with `created` taken from the file's creation time. |
 | An existing note is edited in Obsidian | Processes the edit after the configured idle/debounce checks. Depending on settings, updates `modified` and adds today's tag. |
-| A note is edited with Obsidian CLI on desktop | Tracks supported CLI edits after the command finishes, then applies the same checks as an editor change. Turn this off with **Tag notes edited by the CLI**. |
+| A note is edited with Obsidian CLI on desktop | Tracks supported CLI edits, including new notes with content, after the command finishes, then applies the same checks as an editor change. Skips files whose modification time is older than the command, because sync wrote them. Turn this off with **Tag notes edited by the CLI**. |
 | A note changes through sync, the filesystem, or another plugin | Does not treat the change as a user edit, so it does not add today's tag. |
 
 The default idle threshold is five seconds and the processing debounce is three seconds. Optional checks can process an edit when you switch files or move focus away from the editor. An actively open note may wait until you switch away before a check can safely update it.
@@ -111,7 +112,7 @@ API version `1` exposes `buildDateTag(date)` and `getBaseTag()`. Dates may be a 
 
 | Symptom | What to check |
 | --- | --- |
-| A note is not tagged | Confirm it is in scope and not in an excluded folder. Existing-note edits must come through Obsidian's editor or the supported desktop CLI. |
+| A note is not tagged | Confirm it is in scope and not in an excluded folder. A new note that another program wrote is tagged at its first edit. Existing-note edits must come through Obsidian's editor or the supported desktop CLI. |
 | A template-created note has unexpected frontmatter | Enable Templater's creation trigger on this device and confirm the folder or regex rule matches. |
 | `modified` is not changing | Check **Update frontmatter modified** or configure Linter and enable **Delegate modified to Linter**. |
 | The plugin reports malformed frontmatter | Repair the YAML before retrying. The plugin reports the problem rather than silently replacing malformed data. |

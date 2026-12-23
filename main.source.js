@@ -36,6 +36,9 @@ const DEFAULT_SETTINGS = {
   enableDebugLogging: false,
 };
 
+// How long after its creation a note that is opened counts as created by the user.
+const NEW_NOTE_OPEN_WINDOW_MS = 2000;
+
 // Class for handling file operations with safety checks
 class FileProcessor {
   constructor(app, settings) {
@@ -112,6 +115,14 @@ class FileProcessor {
 
     try {
       await this.safeUpdate(file, (frontmatter) => {
+        // Notes that arrived through sync are not stamped on creation, so the
+        // first edit fills in what is missing.
+        const createdAt = file.stat?.ctime ? new Date(file.stat.ctime) : new Date();
+        this.frontmatterMgr.ensureCreationFields(
+          frontmatter,
+          DateHelper.formatTimestamp(createdAt)
+        );
+
         // Update modified timestamp if not delegated
         if (
           this.settings.updateFrontmatterModified &&
@@ -189,6 +200,7 @@ class DateTagsPlugin extends Plugin {
     this.layoutReadyTime = 0;
     this._processor = null;
     this.processingFiles = new Set();
+    this.unopenedNewNotes = new Map();
     this.api = {
       version: 1,
       buildDateTag: (dateInput = new Date()) =>
@@ -309,6 +321,9 @@ class DateTagsPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on('modify', (file) => this.handleModify(file))
+    );
+    this.registerEvent(
+      this.app.workspace.on('file-open', (file) => this.handleFileOpen(file))
     );
 
     // Templater events
@@ -436,11 +451,51 @@ class DateTagsPlugin extends Plugin {
     }
   }
 
+  // The vault fires the same create event for a note the user makes and for one
+  // that sync or another program writes. A note the user makes is empty, or it
+  // opens right away with its template content.
   async handleCreate(file) {
     if (this.shouldSkipFile(file)) {
       return;
     }
 
+    const isOpen = this.app.workspace.getActiveFile()?.path === file.path;
+    if (file.stat.size > 0 && !isOpen) {
+      if (this.cliTracker?.noteModified(file.path, file.stat.mtime)) {
+        this.debugLog('handleCreate: DEFERRED (CLI command)', { file: file.path });
+        return;
+      }
+      this.debugLog('handleCreate: SKIPPED (not created by the user)', {
+        file: file.path,
+      });
+      this.rememberUnopenedNewNote(file.path);
+      return;
+    }
+
+    await this.stampNewNote(file);
+  }
+
+  rememberUnopenedNewNote(path) {
+    const now = Date.now();
+    for (const [oldPath, createdAt] of this.unopenedNewNotes) {
+      if (now - createdAt <= NEW_NOTE_OPEN_WINDOW_MS) break;
+      this.unopenedNewNotes.delete(oldPath);
+    }
+    this.unopenedNewNotes.delete(path);
+    this.unopenedNewNotes.set(path, now);
+  }
+
+  async handleFileOpen(file) {
+    const createdAt = this.unopenedNewNotes.get(file?.path);
+    if (createdAt === undefined) return;
+
+    this.unopenedNewNotes.delete(file.path);
+    if (Date.now() - createdAt > NEW_NOTE_OPEN_WINDOW_MS) return;
+    if (this.shouldSkipFile(file)) return;
+    await this.stampNewNote(file);
+  }
+
+  async stampNewNote(file) {
     if (this.processingFiles.has(file.path)) {
       this.debugLog('handleCreate: SKIPPED (already processing)', {
         file: file.path,
@@ -463,7 +518,7 @@ class DateTagsPlugin extends Plugin {
     if (
       this.layoutReady &&
       !this.processor?.isModifying &&
-      this.cliTracker?.noteModified(file.path)
+      this.cliTracker?.noteModified(file.path, file.stat?.mtime)
     ) {
       this.debugLog('handleModify: DEFERRED (CLI command)', { file: file.path });
       return;

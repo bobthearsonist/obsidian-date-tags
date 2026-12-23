@@ -9,11 +9,15 @@ class FrontmatterManager {
   }
 
   ensureFrontmatter(frontmatter, timestamp) {
-    if (!frontmatter.created) {
-      frontmatter.created = timestamp;
-    }
+    this.ensureCreationFields(frontmatter, timestamp);
     if (!frontmatter.modified) {
       frontmatter.modified = timestamp;
+    }
+  }
+
+  ensureCreationFields(frontmatter, createdTimestamp) {
+    if (!frontmatter.created) {
+      frontmatter.created = createdTimestamp;
     }
     if (this.settings.addTypeIfMissing && !frontmatter.type) {
       frontmatter.type = this.settings.typeValue;
