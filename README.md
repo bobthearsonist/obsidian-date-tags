@@ -126,7 +126,7 @@ npm test
 npm run build
 ```
 
-`main.source.js` is the plugin entry point. The build bundles browser-compatible dependencies and their license notices into `main.js`. Release tags must exactly match `manifest.json`'s version, without a `v` prefix. Each release includes only `main.js` and `manifest.json`; GitHub Actions verifies these assets against the build and creates artifact attestations.
+`main.source.js` is the plugin entry point. The build bundles browser-compatible dependencies and their license notices into `main.js`. Release tags must exactly match `manifest.json`'s version, without a `v` prefix. Each release includes only `main.js` and `manifest.json`. GitHub Actions builds, attests, and publishes them when a version bump is merged to `main`.
 
 See the [release guide](docs/releasing.md) for the full release and Obsidian directory update process.
 

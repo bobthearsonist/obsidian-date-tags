@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check whether this version is already released
+        id: check
+        run: |
+          version=$(jq -r .version manifest.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A draft also counts as found, but it is not released.
+          if [ "$(gh release view "$version" --json isDraft --jq .isDraft)" = false ]; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.released != 'true'
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Test and build
+        if: steps.check.outputs.released != 'true'
+        env:
+          GH_TOKEN: ''
+        run: |
+          npm ci
+          npm test
+          npm run build
+          git diff --exit-code -- main.js
+
+      - name: Attest release files
+        if: steps.check.outputs.released != 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+
+      # Attestation comes first so that no published release is ever unattested.
+      - name: Publish release
+        if: steps.check.outputs.released != 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          tail -n +2 release-notes.md |
+            gh release create "$VERSION" main.js manifest.json \
+              --target "$GITHUB_SHA" --title "$VERSION" --notes-file -
