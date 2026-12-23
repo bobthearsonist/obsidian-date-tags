@@ -635,7 +635,7 @@ class DateTagsPlugin extends Plugin {
   async processTrackedUserEdit(file, source) {
     if (!this.layoutReady || !this.processor) return false;
 
-    if (this.processingFiles.has(file.path) || this.processor.isModifying) {
+    if (this.isBusyWith(file)) {
       this.debugLog('processTrackedUserEdit: SKIPPED (already processing)', {
         file: file.path,
         source,
@@ -671,6 +671,10 @@ class DateTagsPlugin extends Plugin {
     }
   }
 
+  isBusyWith(file) {
+    return this.processingFiles.has(file.path) || this.processor.isModifying;
+  }
+
   // One report at a time: an edit is skipped while another note is being written.
   tagReportedEdits(paths) {
     const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
@@ -695,10 +699,17 @@ class DateTagsPlugin extends Plugin {
       const userTyping =
         activeFile?.path === file.path &&
         Date.now() - this.lastUserEdit < this.settings.idleTimeMs;
-      const done =
-        !userTyping && (await this.processTrackedUserEdit(file, source));
-      if (done) tagged.push(file.path);
-      else this.editedFiles.add(file.path);
+      // A stamp from elsewhere, such as a finished template, takes a moment.
+      for (let i = 0; i < 40 && this.isBusyWith(file); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const later = userTyping || this.isBusyWith(file);
+      if (later) this.editedFiles.add(file.path);
+      else if (await this.processTrackedUserEdit(file, source)) {
+        tagged.push(file.path);
+      }
+      // A note that cannot be stamped, for example because its properties are
+      // damaged, is not tried again: the caller sees that it is missing.
     }
     return tagged;
   }

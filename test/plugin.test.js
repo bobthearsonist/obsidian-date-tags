@@ -237,3 +237,21 @@ test('leaves a reported note the user is typing in to the idle checks', async (t
   assert.deepEqual(await ctx.plugin.api.tagEdits([file.path]), []);
   assert.deepEqual(ctx.writes, []);
 });
+
+test('waits for a stamp in progress before tagging a reported note', async (t) => {
+  const ctx = await setup(t);
+  ctx.addFile('notes/a.md', { size: 20, ctime: Date.now() - 60000 });
+  ctx.plugin.processor.isModifying = true;
+  setTimeout(() => (ctx.plugin.processor.isModifying = false), 80);
+  assert.deepEqual(await ctx.plugin.api.tagEdits(['notes/a.md']), ['notes/a.md']);
+});
+
+test('does not keep retrying a reported note that cannot be stamped', async (t) => {
+  const ctx = await setup(t);
+  ctx.addFile('notes/broken.md', { size: 20, ctime: Date.now() - 60000 });
+  ctx.plugin.app.fileManager.processFrontMatter = async () => {
+    throw new Error('bad YAML');
+  };
+  assert.deepEqual(await ctx.plugin.api.tagEdits(['notes/broken.md']), []);
+  assert.equal(ctx.plugin.editedFiles.size, 0);
+});
