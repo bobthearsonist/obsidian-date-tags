@@ -65,6 +65,7 @@ For backdated notes, set `created` to the intended creation date. Template-compl
 | Another program or plugin writes a new note with content and does not open it | Leaves it unchanged until your first edit, as above. |
 | An existing note is edited in Obsidian | Processes the edit after the configured idle/debounce checks. Depending on settings, updates `modified` and adds today's tag. |
 | A note is edited with Obsidian CLI on desktop | Tracks supported CLI edits, including new notes with content, after the command finishes, then applies the same checks as an editor change. Skips notes that sync writes while the command runs. Turn this off with **Tag notes edited by the CLI**. |
+| Another plugin reports an edit through the [plugin API](#plugin-api) | Tags the note as if you had edited it. |
 | A note changes through sync, the filesystem, or another plugin | Does not treat the change as a user edit, even if the note is open, so it does not add today's tag. |
 
 The default idle threshold is five seconds and the processing debounce is three seconds. Optional checks can process an edit when you switch files or move focus away from the editor. An actively open note may wait until you switch away before a check can safely update it.
@@ -107,7 +108,15 @@ const api = app.plugins.plugins['date-tags']?.api;
 const tag = api?.buildDateTag('2026-11-03'); // date/2026/11/03 by default
 ```
 
-API version `1` exposes `buildDateTag(date)` and `getBaseTag()`. Dates may be a `Date`, `YYYY-MM-DD`, or `YYYYMMDD`. This read-only API does not mark notes as edited.
+Version `1` has `buildDateTag(date)` and `getBaseTag()`. Dates may be a `Date`, `YYYY-MM-DD`, or `YYYYMMDD`.
+
+A plugin that edits notes for the user can report the edits, because changes made by other plugins are otherwise ignored:
+
+```js
+if (api?.version >= 2) await api.tagEdits(['Projects/Plan.md']);
+```
+
+Version `2` adds `tagEdits(paths)`. It treats each in-scope note as edited by the user now, and resolves to the paths it tagged. A note the user is typing in is tagged by the normal idle checks instead.
 
 ## Troubleshooting
 

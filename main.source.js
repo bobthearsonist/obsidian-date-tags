@@ -240,13 +240,14 @@ class DateTagsPlugin extends Plugin {
     this.unopenedNewNotes = new RecentPaths(NEW_NOTE_OPEN_WINDOW_MS);
     this.recentWrites = new RecentPaths(EDITOR_RELOAD_WINDOW_MS);
     this.api = {
-      version: 1,
+      version: 2,
       buildDateTag: (dateInput = new Date()) =>
         DateHelper.buildDateTag(
           this.settings?.baseTag || DEFAULT_SETTINGS.baseTag,
           DateHelper.parseDateInput(dateInput)
         ),
       getBaseTag: () => this.settings?.baseTag || DEFAULT_SETTINGS.baseTag,
+      tagEdits: (paths) => this.tagReportedEdits(paths),
     };
   }
 
@@ -303,7 +304,7 @@ class DateTagsPlugin extends Plugin {
         target: window,
         isEnabled: () => this.settings.tagCliEdits,
         onCommandSettled: (paths, command) =>
-          this.processCliEdits(paths, command),
+          this.processReportedEdits(paths, `cli:${command}`),
       });
       if (this.cliTracker.install()) {
         this.register(() => this.cliTracker?.uninstall());
@@ -568,7 +569,7 @@ class DateTagsPlugin extends Plugin {
   async handleModify(file) {
     this.recentWrites.add(file.path);
 
-    // CLI edits are tagged once the command finishes; see processCliEdits.
+    // CLI edits are tagged once the command finishes; see processReportedEdits.
     if (
       this.layoutReady &&
       !this.processor?.isModifying &&
@@ -670,8 +671,20 @@ class DateTagsPlugin extends Plugin {
     }
   }
 
-  async processCliEdits(paths, command) {
-    if (!this.layoutReady || !this.processor) return;
+  // One report at a time: an edit is skipped while another note is being written.
+  tagReportedEdits(paths) {
+    const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+    const run = () => this.processReportedEdits(list, 'api');
+    const result = (this.reportedEdits ?? Promise.resolve()).then(run);
+    this.reportedEdits = result.catch(() => {});
+    return result;
+  }
+
+  // Edits that did not come through the editor: a CLI command, or another plugin
+  // that reports its own. Returns the paths that were tagged.
+  async processReportedEdits(paths, source) {
+    const tagged = [];
+    if (!this.layoutReady || !this.processor) return tagged;
 
     for (const path of paths) {
       const file = this.app.vault.getAbstractFileByPath(path);
@@ -683,9 +696,11 @@ class DateTagsPlugin extends Plugin {
         activeFile?.path === file.path &&
         Date.now() - this.lastUserEdit < this.settings.idleTimeMs;
       const done =
-        !userTyping && (await this.processTrackedUserEdit(file, `cli:${command}`));
-      if (!done) this.editedFiles.add(file.path);
+        !userTyping && (await this.processTrackedUserEdit(file, source));
+      if (done) tagged.push(file.path);
+      else this.editedFiles.add(file.path);
     }
+    return tagged;
   }
 
   async handleTemplaterComplete(file) {

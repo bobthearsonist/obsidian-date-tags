@@ -476,12 +476,13 @@ var DateTagsPlugin = class extends Plugin {
     this.unopenedNewNotes = new RecentPaths(NEW_NOTE_OPEN_WINDOW_MS);
     this.recentWrites = new RecentPaths(EDITOR_RELOAD_WINDOW_MS);
     this.api = {
-      version: 1,
+      version: 2,
       buildDateTag: (dateInput = /* @__PURE__ */ new Date()) => DateHelper.buildDateTag(
         this.settings?.baseTag || DEFAULT_SETTINGS.baseTag,
         DateHelper.parseDateInput(dateInput)
       ),
-      getBaseTag: () => this.settings?.baseTag || DEFAULT_SETTINGS.baseTag
+      getBaseTag: () => this.settings?.baseTag || DEFAULT_SETTINGS.baseTag,
+      tagEdits: (paths) => this.tagReportedEdits(paths)
     };
   }
   // Lazy initialization of FileProcessor - only create after layout is ready
@@ -519,7 +520,7 @@ var DateTagsPlugin = class extends Plugin {
       this.cliTracker = createCliEditTracker({
         target: window,
         isEnabled: () => this.settings.tagCliEdits,
-        onCommandSettled: (paths, command) => this.processCliEdits(paths, command)
+        onCommandSettled: (paths, command) => this.processReportedEdits(paths, `cli:${command}`)
       });
       if (this.cliTracker.install()) {
         this.register(() => this.cliTracker?.uninstall());
@@ -816,19 +817,34 @@ var DateTagsPlugin = class extends Plugin {
       this.processingFiles.delete(file.path);
     }
   }
-  async processCliEdits(paths, command) {
+  // One report at a time: an edit is skipped while another note is being written.
+  tagReportedEdits(paths) {
+    const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+    const run = () => this.processReportedEdits(list, "api");
+    const result = (this.reportedEdits ?? Promise.resolve()).then(run);
+    this.reportedEdits = result.catch(() => {
+    });
+    return result;
+  }
+  // Edits that did not come through the editor: a CLI command, or another plugin
+  // that reports its own. Returns the paths that were tagged.
+  async processReportedEdits(paths, source) {
+    const tagged = [];
     if (!this.layoutReady || !this.processor)
-      return;
+      return tagged;
     for (const path of paths) {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile) || !this.processor.isInScope(file))
         continue;
       const activeFile = this.app.workspace.getActiveFile();
       const userTyping = activeFile?.path === file.path && Date.now() - this.lastUserEdit < this.settings.idleTimeMs;
-      const done = !userTyping && await this.processTrackedUserEdit(file, `cli:${command}`);
-      if (!done)
+      const done = !userTyping && await this.processTrackedUserEdit(file, source);
+      if (done)
+        tagged.push(file.path);
+      else
         this.editedFiles.add(file.path);
     }
+    return tagged;
   }
   async handleTemplaterComplete(file) {
     if (!this.layoutReady || !this.processor)

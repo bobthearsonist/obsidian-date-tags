@@ -70,6 +70,7 @@ async function setup(t, { runCli = async () => 'ok' } = {}) {
   await plugin.onload();
 
   return {
+    plugin,
     handlers,
     state,
     writes,
@@ -207,4 +208,32 @@ test('separates CLI edits from sync writes that arrive during a command', async 
 
   assert.deepEqual(ctx.writes, ['notes/cli-new.md', 'notes/cli-edit.md']);
   assert.ok(ctx.frontmatter['notes/cli-new.md'].created);
+});
+
+test('tags edits that another plugin reports, and only those', async (t) => {
+  const ctx = await setup(t);
+  const old = { size: 20, ctime: Date.now() - 60000, mtime: Date.now() };
+  for (const path of ['notes/a.md', 'notes/b.md', 'notes/other.md', 'Templates/t.md']) {
+    ctx.addFile(path, old);
+  }
+
+  // Reported together, without waiting for each other.
+  const tagged = await Promise.all([
+    ctx.plugin.api.tagEdits(['notes/a.md', 'Templates/t.md', 'notes/missing.md']),
+    ctx.plugin.api.tagEdits('notes/b.md'),
+  ]);
+
+  assert.deepEqual(tagged, [['notes/a.md'], ['notes/b.md']]);
+  assert.deepEqual(ctx.writes, ['notes/a.md', 'notes/b.md']);
+  assert.equal(ctx.frontmatter['notes/a.md'].tags.length, 1);
+});
+
+test('leaves a reported note the user is typing in to the idle checks', async (t) => {
+  const ctx = await setup(t);
+  const file = ctx.addFile('notes/open.md', { size: 20, ctime: Date.now() - 60000 });
+  ctx.state.active = file;
+  ctx.handlers['editor-change']({}, { file });
+
+  assert.deepEqual(await ctx.plugin.api.tagEdits([file.path]), []);
+  assert.deepEqual(ctx.writes, []);
 });
