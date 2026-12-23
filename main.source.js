@@ -39,6 +39,43 @@ const DEFAULT_SETTINGS = {
 // How long after its creation a note that is opened counts as created by the user.
 const NEW_NOTE_OPEN_WINDOW_MS = 2000;
 
+// A file written on this device reaches the vault events within milliseconds.
+// Sync tools keep the modification time from the other device, so a larger gap
+// in either direction (clocks differ) means the file was written elsewhere.
+const LOCAL_WRITE_WINDOW_MS = 500;
+
+// Obsidian reloads an open note when its file changes, which fires
+// editor-change just after the modify event.
+const EDITOR_RELOAD_WINDOW_MS = 500;
+
+// Some commands create an empty note and write its content a moment later.
+const NEW_NOTE_SETTLE_MS = 500;
+
+class RecentPaths {
+  constructor(windowMs) {
+    this.windowMs = windowMs;
+    this.times = new Map();
+  }
+
+  add(path) {
+    const now = Date.now();
+    for (const [oldPath, time] of this.times) {
+      if (now - time <= this.windowMs) break;
+      this.times.delete(oldPath);
+    }
+    this.times.delete(path);
+    this.times.set(path, now);
+  }
+
+  has(path) {
+    return Date.now() - this.times.get(path) <= this.windowMs;
+  }
+
+  delete(path) {
+    this.times.delete(path);
+  }
+}
+
 // Class for handling file operations with safety checks
 class FileProcessor {
   constructor(app, settings) {
@@ -200,7 +237,8 @@ class DateTagsPlugin extends Plugin {
     this.layoutReadyTime = 0;
     this._processor = null;
     this.processingFiles = new Set();
-    this.unopenedNewNotes = new Map();
+    this.unopenedNewNotes = new RecentPaths(NEW_NOTE_OPEN_WINDOW_MS);
+    this.recentWrites = new RecentPaths(EDITOR_RELOAD_WINDOW_MS);
     this.api = {
       version: 1,
       buildDateTag: (dateInput = new Date()) =>
@@ -275,6 +313,12 @@ class DateTagsPlugin extends Plugin {
     // Track user edits and which files were edited
     this.registerEvent(
       this.app.workspace.on('editor-change', (editor, view) => {
+        if (this.recentWrites.has(view.file?.path)) {
+          this.debugLog('editor-change: SKIPPED (file reloaded)', {
+            file: view.file.path,
+          });
+          return;
+        }
         this.lastUserEdit = Date.now();
         if (view.file?.path) {
           this.editedFiles.add(view.file.path);
@@ -451,46 +495,54 @@ class DateTagsPlugin extends Plugin {
     }
   }
 
+  isWrittenElsewhere(file) {
+    return Math.abs(Date.now() - file.stat.mtime) > LOCAL_WRITE_WINDOW_MS;
+  }
+
   // The vault fires the same create event for a note the user makes and for one
-  // that sync or another program writes. A note the user makes is empty, or it
-  // opens right away with its template content.
+  // that sync or another program writes. A note the user makes is new, and is
+  // either empty or opens right away with its template content.
   async handleCreate(file) {
     if (this.shouldSkipFile(file)) {
       return;
     }
 
+    if (this.isWrittenElsewhere(file)) {
+      this.debugLog('handleCreate: SKIPPED (written elsewhere)', {
+        file: file.path,
+      });
+      return;
+    }
+
     const isOpen = this.app.workspace.getActiveFile()?.path === file.path;
     if (file.stat.size > 0 && !isOpen) {
-      if (this.cliTracker?.noteModified(file.path, file.stat.mtime)) {
+      if (this.cliTracker?.noteModified(file.path)) {
         this.debugLog('handleCreate: DEFERRED (CLI command)', { file: file.path });
         return;
       }
       this.debugLog('handleCreate: SKIPPED (not created by the user)', {
         file: file.path,
       });
-      this.rememberUnopenedNewNote(file.path);
+      this.unopenedNewNotes.add(file.path);
       return;
     }
 
+    const wasEmpty = file.stat.size === 0;
     await this.stampNewNote(file);
-  }
+    if (!wasEmpty) return;
 
-  rememberUnopenedNewNote(path) {
-    const now = Date.now();
-    for (const [oldPath, createdAt] of this.unopenedNewNotes) {
-      if (now - createdAt <= NEW_NOTE_OPEN_WINDOW_MS) break;
-      this.unopenedNewNotes.delete(oldPath);
+    // Content written after the first stamp replaces it, so stamp again. This
+    // changes nothing when the first stamp is still there.
+    await new Promise((resolve) => setTimeout(resolve, NEW_NOTE_SETTLE_MS));
+    if (this.app.vault.getAbstractFileByPath(file.path) === file) {
+      await this.stampNewNote(file);
     }
-    this.unopenedNewNotes.delete(path);
-    this.unopenedNewNotes.set(path, now);
   }
 
   async handleFileOpen(file) {
-    const createdAt = this.unopenedNewNotes.get(file?.path);
-    if (createdAt === undefined) return;
+    if (!this.unopenedNewNotes.has(file?.path)) return;
 
     this.unopenedNewNotes.delete(file.path);
-    if (Date.now() - createdAt > NEW_NOTE_OPEN_WINDOW_MS) return;
     if (this.shouldSkipFile(file)) return;
     await this.stampNewNote(file);
   }
@@ -514,11 +566,14 @@ class DateTagsPlugin extends Plugin {
   }
 
   async handleModify(file) {
+    this.recentWrites.add(file.path);
+
     // CLI edits are tagged once the command finishes; see processCliEdits.
     if (
       this.layoutReady &&
       !this.processor?.isModifying &&
-      this.cliTracker?.noteModified(file.path, file.stat?.mtime)
+      !this.isWrittenElsewhere(file) &&
+      this.cliTracker?.noteModified(file.path)
     ) {
       this.debugLog('handleModify: DEFERRED (CLI command)', { file: file.path });
       return;

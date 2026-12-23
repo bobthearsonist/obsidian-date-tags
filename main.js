@@ -226,13 +226,12 @@ var require_cli_edit_tracker = __commonJS({
           if (!isActive())
             return inner.apply(this, [args, ...rest]);
           const files = /* @__PURE__ */ new Set();
-          const collector = { files, startedAt: Date.now() };
-          collectors.add(collector);
+          collectors.add(files);
           let result;
           try {
             result = await inner.apply(this, [args, ...rest]);
           } finally {
-            collectors.delete(collector);
+            collectors.delete(files);
             if (files.size > 0 && isActive()) {
               const command = Array.isArray(args) ? args[0] : void 0;
               try {
@@ -259,17 +258,12 @@ var require_cli_edit_tracker = __commonJS({
         wrapper = null;
         collectors.clear();
       }
-      function noteModified(path, mtime = Infinity) {
+      function noteModified(path) {
         if (!path)
           return false;
-        let attributed = false;
-        for (const { files, startedAt } of collectors) {
-          if (mtime < startedAt)
-            continue;
+        for (const files of collectors)
           files.add(path);
-          attributed = true;
-        }
-        return attributed;
+        return collectors.size > 0;
       }
       return {
         install,
@@ -322,6 +316,31 @@ var DEFAULT_SETTINGS = {
   enableDebugLogging: false
 };
 var NEW_NOTE_OPEN_WINDOW_MS = 2e3;
+var LOCAL_WRITE_WINDOW_MS = 500;
+var EDITOR_RELOAD_WINDOW_MS = 500;
+var NEW_NOTE_SETTLE_MS = 500;
+var RecentPaths = class {
+  constructor(windowMs) {
+    this.windowMs = windowMs;
+    this.times = /* @__PURE__ */ new Map();
+  }
+  add(path) {
+    const now = Date.now();
+    for (const [oldPath, time] of this.times) {
+      if (now - time <= this.windowMs)
+        break;
+      this.times.delete(oldPath);
+    }
+    this.times.delete(path);
+    this.times.set(path, now);
+  }
+  has(path) {
+    return Date.now() - this.times.get(path) <= this.windowMs;
+  }
+  delete(path) {
+    this.times.delete(path);
+  }
+};
 var FileProcessor = class {
   constructor(app, settings) {
     this.app = app;
@@ -454,7 +473,8 @@ var DateTagsPlugin = class extends Plugin {
     this.layoutReadyTime = 0;
     this._processor = null;
     this.processingFiles = /* @__PURE__ */ new Set();
-    this.unopenedNewNotes = /* @__PURE__ */ new Map();
+    this.unopenedNewNotes = new RecentPaths(NEW_NOTE_OPEN_WINDOW_MS);
+    this.recentWrites = new RecentPaths(EDITOR_RELOAD_WINDOW_MS);
     this.api = {
       version: 1,
       buildDateTag: (dateInput = /* @__PURE__ */ new Date()) => DateHelper.buildDateTag(
@@ -507,6 +527,12 @@ var DateTagsPlugin = class extends Plugin {
     });
     this.registerEvent(
       this.app.workspace.on("editor-change", (editor, view) => {
+        if (this.recentWrites.has(view.file?.path)) {
+          this.debugLog("editor-change: SKIPPED (file reloaded)", {
+            file: view.file.path
+          });
+          return;
+        }
         this.lastUserEdit = Date.now();
         if (view.file?.path) {
           this.editedFiles.add(view.file.path);
@@ -648,44 +674,47 @@ var DateTagsPlugin = class extends Plugin {
       }
     }
   }
+  isWrittenElsewhere(file) {
+    return Math.abs(Date.now() - file.stat.mtime) > LOCAL_WRITE_WINDOW_MS;
+  }
   // The vault fires the same create event for a note the user makes and for one
-  // that sync or another program writes. A note the user makes is empty, or it
-  // opens right away with its template content.
+  // that sync or another program writes. A note the user makes is new, and is
+  // either empty or opens right away with its template content.
   async handleCreate(file) {
     if (this.shouldSkipFile(file)) {
       return;
     }
+    if (this.isWrittenElsewhere(file)) {
+      this.debugLog("handleCreate: SKIPPED (written elsewhere)", {
+        file: file.path
+      });
+      return;
+    }
     const isOpen = this.app.workspace.getActiveFile()?.path === file.path;
     if (file.stat.size > 0 && !isOpen) {
-      if (this.cliTracker?.noteModified(file.path, file.stat.mtime)) {
+      if (this.cliTracker?.noteModified(file.path)) {
         this.debugLog("handleCreate: DEFERRED (CLI command)", { file: file.path });
         return;
       }
       this.debugLog("handleCreate: SKIPPED (not created by the user)", {
         file: file.path
       });
-      this.rememberUnopenedNewNote(file.path);
+      this.unopenedNewNotes.add(file.path);
       return;
     }
+    const wasEmpty = file.stat.size === 0;
     await this.stampNewNote(file);
-  }
-  rememberUnopenedNewNote(path) {
-    const now = Date.now();
-    for (const [oldPath, createdAt] of this.unopenedNewNotes) {
-      if (now - createdAt <= NEW_NOTE_OPEN_WINDOW_MS)
-        break;
-      this.unopenedNewNotes.delete(oldPath);
+    if (!wasEmpty)
+      return;
+    await new Promise((resolve) => setTimeout(resolve, NEW_NOTE_SETTLE_MS));
+    if (this.app.vault.getAbstractFileByPath(file.path) === file) {
+      await this.stampNewNote(file);
     }
-    this.unopenedNewNotes.delete(path);
-    this.unopenedNewNotes.set(path, now);
   }
   async handleFileOpen(file) {
-    const createdAt = this.unopenedNewNotes.get(file?.path);
-    if (createdAt === void 0)
+    if (!this.unopenedNewNotes.has(file?.path))
       return;
     this.unopenedNewNotes.delete(file.path);
-    if (Date.now() - createdAt > NEW_NOTE_OPEN_WINDOW_MS)
-      return;
     if (this.shouldSkipFile(file))
       return;
     await this.stampNewNote(file);
@@ -707,7 +736,8 @@ var DateTagsPlugin = class extends Plugin {
     }
   }
   async handleModify(file) {
-    if (this.layoutReady && !this.processor?.isModifying && this.cliTracker?.noteModified(file.path, file.stat?.mtime)) {
+    this.recentWrites.add(file.path);
+    if (this.layoutReady && !this.processor?.isModifying && !this.isWrittenElsewhere(file) && this.cliTracker?.noteModified(file.path)) {
       this.debugLog("handleModify: DEFERRED (CLI command)", { file: file.path });
       return;
     }

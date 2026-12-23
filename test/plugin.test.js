@@ -53,8 +53,11 @@ async function setup(t, { runCli = async () => 'ok' } = {}) {
     plugins: { plugins: {} },
     fileManager: {
       async processFrontMatter(file, update) {
-        writes.push(file.path);
+        const before = JSON.stringify(frontmatter[file.path]);
         update((frontmatter[file.path] ||= {}));
+        if (JSON.stringify(frontmatter[file.path]) !== before) {
+          writes.push(file.path);
+        }
       },
     },
   };
@@ -90,10 +93,52 @@ test('stamps an empty note on creation', async (t) => {
   assert.equal(result.tags.length, 1);
 });
 
-test('leaves a note that arrives with content unchanged', async (t) => {
+test('stamps an empty note again when content written later replaced the stamp', async (t) => {
   const ctx = await setup(t);
-  await ctx.handlers.create(ctx.addFile('notes/synced.md', { size: 120 }));
+  const created = ctx.handlers.create(ctx.addFile('notes/captured.md'));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(ctx.writes, ['notes/captured.md']);
+  ctx.frontmatter['notes/captured.md'] = {};
+  await created;
+
+  assert.ok(ctx.frontmatter['notes/captured.md'].created);
+});
+
+test('leaves a note that another program writes unchanged', async (t) => {
+  const ctx = await setup(t);
+  await ctx.handlers.create(ctx.addFile('notes/written.md', { size: 120 }));
   assert.deepEqual(ctx.writes, []);
+});
+
+test('leaves a note written on another device unchanged, even if empty or opened', async (t) => {
+  const ctx = await setup(t);
+  const now = Date.now();
+  await ctx.handlers.create(ctx.addFile('notes/empty.md', { ctime: now - 3000 }));
+  await ctx.handlers.create(ctx.addFile('notes/clock-ahead.md', { ctime: now + 60000 }));
+
+  const opened = ctx.addFile('notes/opened.md', { size: 120, ctime: now - 3000 });
+  await ctx.handlers.create(opened);
+  await ctx.handlers['file-open'](opened);
+
+  assert.deepEqual(ctx.writes, []);
+});
+
+test('counts typing as an edit, but not the reload of an open note', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const ctx = await setup(t);
+  const file = ctx.addFile('notes/open.md', { size: 120, ctime: Date.now() - 60000 });
+
+  await ctx.handlers.modify(file);
+  ctx.handlers['editor-change']({}, { file });
+  t.mock.timers.tick(6000);
+  await ctx.handlers.modify(file);
+  assert.deepEqual(ctx.writes, []);
+
+  t.mock.timers.tick(1000);
+  ctx.handlers['editor-change']({}, { file });
+  t.mock.timers.tick(6000);
+  await ctx.handlers.modify(file);
+  assert.deepEqual(ctx.writes, ['notes/open.md']);
 });
 
 test('stamps a note with content when it is open or opens right after creation', async (t) => {
@@ -111,7 +156,7 @@ test('stamps a note with content when it is open or opens right after creation',
   assert.deepEqual(ctx.writes, ['notes/open.md', 'notes/daily.md']);
 });
 
-test('does not stamp an arrived note that is opened later', async (t) => {
+test('does not stamp a note from another program that is opened later', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const ctx = await setup(t);
   const file = ctx.addFile('notes/synced.md', { size: 120 });
